@@ -1,0 +1,123 @@
+name: Deploy GHOST DXG (Direct ZIP or Repo)
+
+# Works whether you upload GHOST-DXG.zip directly to the repository root
+# or push the extracted source files.
+# NOTE: GitHub Pages hosts ONLY the static web interface (dist/).
+# Run the persistent WhatsApp Baileys Node.js backend on Render, Railway, Docker, or a VPS
+# and set Repository Variable VITE_API_BASE_URL to that backend URL.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-package:
+    name: Extract ZIP, Test, Build & Package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract uploaded ZIP if source is not yet extracted
+        run: |
+          if [ ! -f package.json ]; then
+            if [ -f GHOST-DXG.zip ]; then
+              echo "Extracting GHOST-DXG.zip..."
+              unzip -o GHOST-DXG.zip -x ".github/workflows/deploy.yml"
+            else
+              ZIP_FILE=$(ls -1 *.zip 2>/dev/null | head -n 1 || true)
+              if [ -n "$ZIP_FILE" ]; then
+                echo "Extracting $ZIP_FILE..."
+                unzip -o "$ZIP_FILE" -x ".github/workflows/deploy.yml"
+              else
+                echo "Error: Neither package.json nor a project ZIP file was found."
+                exit 1
+              fi
+            fi
+          fi
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript check (lint)
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Determine GitHub Pages base path
+        id: basepath
+        run: |
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          if [[ "$REPO_NAME" == *.github.io ]]; then
+            echo "base=/" >> "$GITHUB_OUTPUT"
+          else
+            echo "base=/${REPO_NAME}/" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build static frontend
+        env:
+          VITE_BASE_PATH: ${{ steps.basepath.outputs.base }}
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+        run: npm run build
+
+      - name: Copy index.html to 404.html for SPA routing
+        run: cp dist/index.html dist/404.html
+
+      - name: Package deployable bot & web archive
+        run: |
+          zip -r GHOST-DXG-BUILD.zip . \
+            -x "node_modules/*" \
+            -x ".git/*" \
+            -x "sessions/*" \
+            -x "sessions-meta/*" \
+            -x ".playwright-cli/*" \
+            -x ".env" \
+            -x "*.zip"
+
+      - name: Upload GHOST-DXG-BOT artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GHOST-DXG-BOT
+          path: GHOST-DXG-BUILD.zip
+          if-no-files-found: error
+
+      - name: Setup GitHub Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy-pages:
+    if: github.event_name != 'pull_request'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build-and-package
+    steps:
+      - name: Deploy static site to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
